@@ -1,0 +1,173 @@
+To protect metadata in Kubernetes, block Pod access to the cloud provider's Instance Metadata Service (IMDS) at 169.254.169.254 and use Workload Identity instead of node-level IAM roles
+
+Because "metadata" in Kubernetes usually refers to either Cloud Instance Metadata (where Pods steal underlying node credentials) or Kubernetes API Pod Metadata (labels, annotations, and specs), apply the controls below based on what you are securing.
+
+
+Block Cloud Instance Metadata Access (IMDS)
+
+By default, Pods can query the cloud metadata endpoint (169.254.169.254) to retrieve temporary cloud credentials attached to the worker node.
+
+• Enforce egress NetworkPolicies. Apply a default-deny egress policy or explicitly block traffic to 169.254.169.254/32 across all application namespaces. Only allowlist system Pods (like CNI plugins or CSI drivers) that genuinely require node metadata
+
+############
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: block-cloud-metadata
+  namespace: production
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 169.254.169.254/32
+#############
+
+@@@@@@@@@
+
+Cloud providers expose metadata services at well-known IP addresses that instances can query without authentication. 
+
+On AWS, the metadata service at 169.254.169.254 provides IAM credentials for the instance role. 
+
+On GCP, 169.254.169.254/computeMetadata/v1/ exposes service account tokens. 
+
+Azure uses 169.254.169.254/metadata/ for similar purposes.
+
+When pods run with host networking or can access the node's network namespace, they can query these endpoints. A compromised container could retrieve instance credentials and use them to access cloud resources beyond its intended permissions, bypassing pod-level security controls.
+
+Option #1 - The most effective defense is preventing network access to metadata endpoints. Network policies can block egress traffic to the metadata IP:
+
+vim block-metadata-access.yaml
+
+###file start here
+# block-metadata-access.yaml
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: block-metadata-endpoint
+  namespace: production
+spec:
+  # Apply to all pods in namespace
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  # Block access to cloud metadata IP
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 169.254.169.254/32  # Block AWS/GCP/Azure metadata
+  # Allow DNS
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+  # Allow same-namespace pod traffic (adjust as needed)
+  - to:
+    - podSelector: {}
+
+### file end here
+
+kubectl apply -f block-metadata-access.yaml
+
+# Verify policy is active
+kubectl get networkpolicy -n production
+
+# Test that metadata access is blocked
+kubectl run test -n production --image=curlimages/curl --rm -it -- \
+  curl -m 5 http://169.254.169.254/latest/meta-data/
+# Should timeout or fail
+
+Option #2 - Using Calico GlobalNetworkPolicy
+For cluster-wide enforcement, use Calico's GlobalNetworkPolicy:
+
+vim global-block-metadata.yaml
+
+### file start here
+# global-block-metadata.yaml
+apiVersion: projectcalico.org/v3
+kind: GlobalNetworkPolicy
+metadata:
+  name: block-cloud-metadata
+spec:
+  # Apply to all pods in labeled namespaces except explicitly trusted pods
+  namespaceSelector: block-metadata == "true"
+  selector: '!has(metadata-access)'
+  order: 100
+  types:
+  - Egress
+  egress:
+  # Deny metadata endpoint
+  - action: Deny
+    protocol: TCP
+    destination:
+      nets:
+      - 169.254.169.254/32
+  # Allow everything else
+  - action: Allow
+
+### file end here
+
+Now - Label namespaces to enforce the policy:
+
+# Install Calico CLI
+curl -L https://github.com/projectcalico/calico/releases/latest/download/calicoctl-linux-amd64 -o calicoctl
+chmod +x calicoctl
+sudo mv calicoctl /usr/local/bin/
+
+# Apply global policy
+calicoctl apply -f global-block-metadata.yaml
+
+# Label namespaces for enforcement
+kubectl label namespace production block-metadata=true
+kubectl label namespace staging block-metadata=true
+
+# Exempt specific pods that need metadata access
+kubectl label pod trusted-pod -n production metadata-access=allowed
+
+
+Option #3 - Implementing IP Tables Rules on Nodes
+For defense in depth, configure iptables on nodes to block metadata access:
+
+# Add iptables rule to drop metadata traffic from containers
+sudo iptables -I FORWARD -s 10.0.0.0/8 -d 169.254.169.254/32 -j DROP
+
+# Make rule persistent (Ubuntu/Debian)
+sudo apt-get install iptables-persistent
+sudo netfilter-persistent save
+
+# For systemd-based persistence, create service
+
+cat <<EOF | sudo tee /etc/systemd/system/block-metadata.service
+[Unit]
+Description=Block Cloud Metadata Access
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/iptables -I FORWARD -s 10.0.0.0/8 -d 169.254.169.254/32 -j DROP
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl enable block-metadata.service
+sudo systemctl start block-metadata.service
+
+This creates a kernel-level block that prevents container traffic from reaching the metadata endpoint.
+
+
+## For specific cloud platform, read the instructions for blocking IMDS
+
